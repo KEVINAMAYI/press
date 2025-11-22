@@ -8,21 +8,19 @@ from typing import TYPE_CHECKING
 
 import boto3
 import frappe
+import requests
 from frappe.core.utils import find
 from frappe.model.document import Document
 from frappe.utils.caching import redis_cache
-
 from press.utils import log_error
 
 if TYPE_CHECKING:
 	from collections.abc import Iterable
-
 	from press.press.doctype.proxy_server.proxy_server import ProxyServer
 
 
 class RootDomain(Document):
 	# begin: auto-generated types
-	# This code is auto-generated. Do not modify anything in this block.
 
 	from typing import TYPE_CHECKING
 
@@ -31,12 +29,19 @@ class RootDomain(Document):
 
 		aws_access_key_id: DF.Data | None
 		aws_secret_access_key: DF.Password | None
+		cloudflare_api_token: DF.Data | None
+		cloudflare_zone_id: DF.Data | None
 		default_cluster: DF.Link
 		default_proxy_server: DF.Link | None
-		dns_provider: DF.Literal["AWS Route 53", "Generic"]
+		dns_provider: DF.Literal["AWS Route 53", "Cloudflare", "Generic"]
 		enabled: DF.Check
 		team: DF.Link | None
+
 	# end: auto-generated types
+
+	# -------------------------------------------------------------------------
+	# TLS HANDLING
+	# -------------------------------------------------------------------------
 
 	def after_insert(self):
 		if self.dns_provider != "Generic" and not frappe.db.exists(
@@ -51,7 +56,9 @@ class RootDomain(Document):
 
 	def obtain_root_domain_tls_certificate(self):
 		try:
-			rsa_key_size = frappe.db.get_value("Press Settings", "Press Settings", "rsa_key_size")
+			rsa_key_size = frappe.db.get_value(
+				"Press Settings", "Press Settings", "rsa_key_size"
+			)
 			frappe.get_doc(
 				{
 					"doctype": "TLS Certificate",
@@ -64,12 +71,25 @@ class RootDomain(Document):
 		except Exception:
 			log_error("Root Domain TLS Certificate Exception")
 
+	# -------------------------------------------------------------------------
+	# PROVIDER TYPE HELPERS
+	# -------------------------------------------------------------------------
+
 	@property
 	def generic_dns_provider(self):
-		if not hasattr(self, "_generic_dns_provider"):
-			self._generic_dns_provider = self.dns_provider == "Generic"
+		return self.dns_provider == "Generic"
 
-		return self._generic_dns_provider
+	@property
+	def is_aws(self):
+		return self.dns_provider == "AWS Route 53"
+
+	@property
+	def is_cloudflare(self):
+		return self.dns_provider == "Cloudflare"
+
+	# -------------------------------------------------------------------------
+	# AWS SUPPORT
+	# -------------------------------------------------------------------------
 
 	@property
 	def boto3_client(self):
@@ -86,7 +106,7 @@ class RootDomain(Document):
 		zones = self.boto3_client.list_hosted_zones_by_name()["HostedZones"]
 		return find(reversed(zones), lambda x: self.name.endswith(x["Name"][:-1]))["Id"]
 
-	def get_dns_record_pages(self) -> Iterable:
+	def get_dns_record_pages(self):
 		try:
 			paginator = self.boto3_client.get_paginator("list_resource_record_sets")
 			return paginator.paginate(
@@ -96,81 +116,152 @@ class RootDomain(Document):
 		except Exception:
 			log_error("Route 53 Pagination Error", domain=self.name)
 
-	def delete_dns_records(self, records: list[str]):
+	# -------------------------------------------------------------------------
+	# CLOUDFLARE SUPPORT
+	# -------------------------------------------------------------------------
+
+	@property
+	def cloudflare_headers(self):
+		return {
+			"Authorization": f"Bearer {self.cloudflare_api_token}",
+			"Content-Type": "application/json",
+		}
+
+	def cloudflare_list_records(self):
 		try:
-			changes = []
-			for record in records:
-				changes.append({"Action": "DELETE", "ResourceRecordSet": record})
-
-			self.boto3_client.change_resource_record_sets(
-				ChangeBatch={"Changes": changes}, HostedZoneId=self.hosted_zone
-			)
-
+			url = f"https://api.cloudflare.com/client/v4/zones/{self.cloudflare_zone_id}/dns_records"
+			resp = requests.get(url, headers=self.cloudflare_headers)
+			return resp.json().get("result", [])
 		except Exception:
-			log_error("Route 53 Record Deletion Error", domain=self.name)
+			log_error("Cloudflare List Records Error", domain=self.name)
+			return []
+
+	def cloudflare_delete_record(self, record_id: str):
+		try:
+			url = f"https://api.cloudflare.com/client/v4/zones/{self.cloudflare_zone_id}/dns_records/{record_id}"
+			requests.delete(url, headers=self.cloudflare_headers)
+		except Exception:
+			log_error("Cloudflare Delete Record Error", domain=self.name)
+
+	def cloudflare_upsert_record(self, site: str, proxy_server: str):
+		try:
+			url = f"https://api.cloudflare.com/client/v4/zones/{self.cloudflare_zone_id}/dns_records"
+			payload = {
+				"type": "CNAME",
+				"name": site,
+				"content": proxy_server,
+				"ttl": 600,
+				"proxied": False,
+			}
+			requests.post(url, headers=self.cloudflare_headers, json=payload)
+		except Exception:
+			log_error("Cloudflare Record Upsert Error", domain=self.name)
+
+	# -------------------------------------------------------------------------
+	# DOMAIN CLEANUP + ACTIVE SITE FETCH
+	# -------------------------------------------------------------------------
 
 	def get_sites_being_renamed(self):
-		# get sites renamed in Server but doc not renamed in press
-		last_hour = datetime.now() - timedelta(hours=1)  # very large bound just to be safe
+		last_hour = datetime.now() - timedelta(hours=1)
 		renaming_sites = frappe.get_all(
 			"Agent Job",
 			{"job_type": "Rename Site", "creation": (">=", last_hour)},
 			pluck="request_data",
 		)
-		return [json.loads(d_str)["new_name"] for d_str in renaming_sites]
+		return [json.loads(d)["new_name"] for d in renaming_sites]
 
 	def get_active_site_domains(self):
 		return frappe.get_all(
-			"Site Domain", {"domain": ("like", f"%{self.name}"), "status": "Active"}, pluck="name"
+			"Site Domain",
+			{"domain": ("like", f"%{self.name}"), "status": "Active"},
+			pluck="name",
 		)
 
 	def get_active_sites(self):
-		return frappe.get_all("Site", {"status": ("!=", "Archived"), "domain": self.name}, pluck="name")
-
-	def get_active_domains(self):
-		active_domains = self.get_active_sites()
-		active_domains.extend(self.get_sites_being_renamed())
-		active_domains.extend(self.get_active_site_domains())
-		return set(active_domains)
-
-	def get_default_cluster_proxies(self):
 		return frappe.get_all(
-			"Proxy Server", {"status": "Active", "cluster": self.default_cluster}, pluck="name"
+			"Site", {"status": ("!=", "Archived"), "domain": self.name}, pluck="name"
 		)
 
-	def remove_unused_cname_records(self):
-		proxies = frappe.get_all("Proxy Server", {"status": "Active"}, pluck="name")
+	def get_active_domains(self):
+		active = self.get_active_sites()
+		active.extend(self.get_sites_being_renamed())
+		active.extend(self.get_active_site_domains())
+		return set(active)
 
+	# -------------------------------------------------------------------------
+	# CLEANUP + UPSERT FOR ALL PROVIDERS
+	# -------------------------------------------------------------------------
+
+	def remove_unused_cname_records(self):
+		if self.generic_dns_provider:
+			return
+
+		if self.is_aws:
+			self._remove_cname_aws()
+		elif self.is_cloudflare:
+			self._remove_cname_cloudflare()
+
+	# AWS deletion
+	def _remove_cname_aws(self):
+		proxies = frappe.get_all("Proxy Server", {"status": "Active"}, pluck="name")
 		default_proxies = self.get_default_cluster_proxies()
 
 		for page in self.get_dns_record_pages():
 			to_delete = []
-
-			frappe.db.commit()
 			active_domains = self.get_active_domains()
 
 			for record in page["ResourceRecordSets"]:
-				# Only look at CNAME records that point to a proxy server
+				if record["Type"] != "CNAME":
+					continue
+
 				value = record["ResourceRecords"][0]["Value"]
-				if record["Type"] == "CNAME" and value in proxies:
-					domain = record["Name"].strip(".")
-					# Delete inactive records
-					if domain not in active_domains:  # noqa: SIM114
-						record["Name"] = domain
-						to_delete.append(record)
-					# Delete records that point to a proxy in the default_cluster
-					# These are covered by * records
-					elif value in default_proxies:
-						record["Name"] = domain
-						to_delete.append(record)
+				if value not in proxies:
+					continue
+
+				domain = record["Name"].strip(".")
+
+				if domain not in active_domains or value in default_proxies:
+					record["Name"] = domain
+					to_delete.append(record)
+
 			if to_delete:
 				self.delete_dns_records(to_delete)
+
+	# Cloudflare deletion
+	def _remove_cname_cloudflare(self):
+		records = self.cloudflare_list_records()
+		active_domains = self.get_active_domains()
+		proxies = frappe.get_all("Proxy Server", {"status": "Active"}, pluck="name")
+		default_proxies = self.get_default_cluster_proxies()
+
+		for record in records:
+			if record["type"] != "CNAME":
+				continue
+
+			value = record["content"]
+
+			if value not in proxies:
+				continue
+
+			name = record["name"]
+
+			if name not in active_domains or value in default_proxies:
+				self.cloudflare_delete_record(record["id"])
+
+	# -------------------------------------------------------------------------
+	# UPSERT OF RECORDS (AWS + CLOUDFLARE)
+	# -------------------------------------------------------------------------
 
 	def update_dns_records_for_sites(self, sites: list[str], proxy_server: str):
 		if self.generic_dns_provider:
 			return
 
-		# update records in batches of 500
+		if self.is_aws:
+			self._upsert_aws(sites, proxy_server)
+		elif self.is_cloudflare:
+			self._upsert_cloudflare(sites, proxy_server)
+
+	def _upsert_aws(self, sites, proxy_server):
 		batch_size = 500
 		for i in range(0, len(sites), batch_size):
 			changes = []
@@ -188,12 +279,22 @@ class RootDomain(Document):
 				)
 
 			self.boto3_client.change_resource_record_sets(
-				ChangeBatch={"Changes": changes}, HostedZoneId=self.hosted_zone
+				ChangeBatch={"Changes": changes},
+				HostedZoneId=self.hosted_zone,
 			)
+
+	def _upsert_cloudflare(self, sites, proxy_server):
+		for site in sites:
+			self.cloudflare_upsert_record(site, proxy_server)
+
+	# -------------------------------------------------------------------------
+	# PROXY ASSIGNMENT
+	# -------------------------------------------------------------------------
 
 	@frappe.whitelist()
 	def add_to_proxies(self):
 		proxies = frappe.get_all("Proxy Server", {"status": "Active"}, pluck="name")
+
 		for proxy_name in proxies:
 			proxy: ProxyServer = frappe.get_doc("Proxy Server", proxy_name)
 			proxy.append("domains", {"domain": self.name})
@@ -201,13 +302,16 @@ class RootDomain(Document):
 			proxy.setup_wildcard_hosts()
 
 
+# -------------------------------------------------------------------------
+# GLOBAL CLEANUP + CACHE
+# -------------------------------------------------------------------------
+
 def cleanup_cname_records():
 	domains = frappe.get_all("Root Domain", pluck="name")
 	for domain_name in domains:
 		domain = RootDomain("Root Domain", domain_name)
 		if domain.generic_dns_provider:
 			continue
-
 		domain.remove_unused_cname_records()
 
 

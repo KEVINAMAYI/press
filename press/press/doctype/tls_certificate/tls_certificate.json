@@ -8,9 +8,11 @@
   "domain",
   "status",
   "team",
+  "challenge_metadata",
   "column_break_3",
   "rsa_key_size",
   "wildcard",
+  "dns_provider",
   "provider",
   "section_break_6",
   "issued_on",
@@ -110,7 +112,6 @@
    "read_only_depends_on": "eval: doc.provider === \"Let's Encrypt\""
   },
   {
-   "devscription": "Certificate + Intermediate + Trust chain for non lets encrypt certificates",
    "fieldname": "full_chain",
    "fieldtype": "Code",
    "label": "Full Chain",
@@ -166,12 +167,24 @@
    "label": "Provider",
    "options": "Let's Encrypt\nOther",
    "reqd": 1
+  },
+  {
+   "default": "AWS Route 53",
+   "fieldname": "dns_provider",
+   "fieldtype": "Select",
+   "label": "Dns Provider",
+   "options": "AWS Route 53\nCloudflare\nGeneric"
+  },
+  {
+   "fieldname": "challenge_metadata",
+   "fieldtype": "Small Text",
+   "label": "Challenge Metadata"
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2025-04-07 14:24:48.585403",
+ "modified": "2025-11-20 18:53:13.695412",
  "modified_by": "Administrator",
  "module": "Press",
  "name": "TLS Certificate",
